@@ -336,11 +336,18 @@ impl PlaylistStore {
         let now = chrono::Utc::now().timestamp_millis();
         let id = uuid::Uuid::new_v4().to_string();
         
-        let songs: Vec<Song> = exported.collection.songs.into_iter().map(|mut s| {
-            s.id = uuid::Uuid::new_v4().to_string();
-            s.added_at = now;
-            s
-        }).collect();
+        // Imported files come from guests too (IMPORT_COLLECTION), and guest
+        // pages put youtubeId and thumbnailUrl into HTML and onclick handlers.
+        // Keep only real video ids and rebuild the thumbnail from the id, so
+        // an import cannot carry script into every guest's page.
+        let songs: Vec<Song> = exported.collection.songs.into_iter()
+            .filter(|s| is_valid_youtube_id(&s.youtube_id))
+            .map(|mut s| {
+                s.id = uuid::Uuid::new_v4().to_string();
+                s.added_at = now;
+                s.thumbnail_url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", s.youtube_id);
+                s
+            }).collect();
         
         {
             let mut pl = self.playlists.write();
@@ -699,5 +706,52 @@ impl RoomStateManager {
     /// Clone a filtered state (public only — for broadcast to remote clients)
     pub fn clone_public_state(&self) -> RoomState {
         self.state.read().public_state()
+    }
+}
+
+/// A YouTube video id: exactly 11 characters of [A-Za-z0-9_-].
+pub(crate) fn is_valid_youtube_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    fn import(songs: &str) -> Vec<Song> {
+        let store = PlaylistStore::new();
+        let data = format!(
+            r#"{{"karaokenatin":"1.0","collection":{{"name":"T","visibility":"public","songs":{}}}}}"#,
+            songs
+        );
+        let id = store.import_collection(&data).expect("import");
+        store.get_all().into_iter().find(|c| c.id == id).unwrap().songs
+    }
+
+    fn song(youtube_id: &str, thumb: &str) -> String {
+        format!(
+            r#"{{"id":"x","youtubeId":{},"title":"t","artist":"a","duration":0,"thumbnailUrl":{},"addedBy":"g","addedAt":0}}"#,
+            serde_json::to_string(youtube_id).unwrap(),
+            serde_json::to_string(thumb).unwrap()
+        )
+    }
+
+    #[test]
+    fn import_rebuilds_thumbnail_from_id() {
+        let songs = import(&format!("[{}]", song("dQw4w9WgXcQ", "x\" onerror=\"alert(1)")));
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].thumbnail_url, "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg");
+    }
+
+    #[test]
+    fn import_drops_songs_with_invalid_ids() {
+        let songs = import(&format!(
+            "[{},{},{}]",
+            song("');alert(1);//", ""),
+            song("short", ""),
+            song("dQw4w9WgXcQ", "")
+        ));
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].youtube_id, "dQw4w9WgXcQ");
     }
 }

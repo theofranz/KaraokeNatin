@@ -783,8 +783,13 @@ fn generate_join_token() -> String {
     Uuid::new_v4().to_string().replace("-", "")
 }
 
-/// Extract YouTube video ID from URL
+/// Extract YouTube video ID from URL. Only a well-formed id is returned:
+/// guests send these URLs, and the id ends up in guest pages' HTML.
 fn extract_youtube_id(url: &str) -> Option<String> {
+    extract_youtube_id_unchecked(url).filter(|id| crate::room_state::is_valid_youtube_id(id))
+}
+
+fn extract_youtube_id_unchecked(url: &str) -> Option<String> {
     // Support various YouTube URL formats
     // https://www.youtube.com/watch?v=VIDEO_ID
     // https://youtu.be/VIDEO_ID
@@ -830,6 +835,12 @@ mod tests {
             extract_youtube_id("dQw4w9WgXcQ"),
             Some("dQw4w9WgXcQ".to_string())
         );
+    }
+
+    #[test]
+    fn extract_youtube_id_rejects_script_payloads() {
+        assert_eq!(extract_youtube_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ#');alert(1);//"), None);
+        assert_eq!(extract_youtube_id("https://youtu.be/x');alert(1)//"), None);
     }
 
     /// T13 regression coverage: `describe_file_path` must handle both

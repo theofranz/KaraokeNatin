@@ -1,0 +1,37 @@
+# Publishes the guest remote page (src-tauri/remote-ui) to GitHub Pages so
+# phones can join a room over the internet: the host's QR code points at
+# https://<owner>.github.io/KaraokeNatin/?h=<host's public peer id>.
+# The same file is also served by the host itself for LAN joins.
+name: Guest page (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/host/src-tauri/remote-ui/**'
+      - '.github/workflows/guest-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: apps/host/src-tauri/remote-ui
+      - id: deployment
+        uses: actions/deploy-pages@v4

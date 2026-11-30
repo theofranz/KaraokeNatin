@@ -7,7 +7,7 @@
     <title>KaraokeNatin Remote</title>
     <!-- Fonts: no internet dependency. 'Inter' is used when installed locally;
          otherwise this degrades to the platform's native UI font stack. -->
-    <script src="/vendor/lucide-1.27.0.min.js"></script>
+    <script src="vendor/lucide-1.27.0.min.js"></script>
     <style>
         * {
             margin: 0;
@@ -1134,10 +1134,53 @@
         .yt-footer a:hover {
             color: var(--accent);
         }
+
+        /* Synced video: lives outside #app so re-renders never reload it */
+        #sync-video {
+            position: relative;
+            width: 100%;
+            max-width: 600px;
+            margin: 0 auto;
+            margin-top: env(safe-area-inset-top);
+            aspect-ratio: 16 / 9;
+            background: #000;
+        }
+
+        #sync-video[hidden] {
+            display: none;
+        }
+
+        /* Taps must not pause this phone's copy; playback follows the host */
+        #sync-video iframe {
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+        }
+
+        .sync-sound-btn {
+            position: absolute;
+            right: 8px;
+            bottom: 8px;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 12px;
+            border: none;
+            border-radius: 999px;
+            background: rgba(0, 0, 0, 0.7);
+            color: #fff;
+            font: inherit;
+            font-size: 13px;
+            cursor: pointer;
+        }
     </style>
 </head>
 
 <body>
+    <div id="sync-video" hidden>
+        <div id="sync-video-player"></div>
+        <button class="sync-sound-btn" id="sync-sound-btn" onclick="toggleSyncSound()"></button>
+    </div>
     <div id="app"></div>
     <div id="toast" class="toast"></div>
     <div id="modal" class="modal-overlay">
@@ -1151,9 +1194,9 @@
         </div>
     </div>
 
-    <script src="/vendor/socket.io-4.8.3.min.js"></script>
-    <script src="/vendor/peerjs-1.5.5.min.js"></script>
-    <script src="/vendor/qrcodejs-1.0.0.min.js"></script>
+    <script src="vendor/socket.io-4.8.3.min.js"></script>
+    <script src="vendor/peerjs-1.5.5.min.js"></script>
+    <script src="vendor/qrcodejs-1.0.0.min.js"></script>
     <script>
         // State
         let state = {
@@ -1178,6 +1221,10 @@
             // Join token from the QR URL (?t=...). The signaling server verifies
             // this on every JOIN_ROOM, so a guest arriving without it is rejected.
             joinToken: new URLSearchParams(window.location.search).get('t') || '',
+            // Internet join (?h=<host's public peer id>): this page was opened
+            // from the public guest site, so there is no LAN server to talk
+            // to; connect through the public PeerJS broker instead.
+            publicHostId: new URLSearchParams(window.location.search).get('h') || '',
             // Local Library (from Native App)
             localPlaylists: [],
             activeLocalCollectionIdx: 0,
@@ -1252,7 +1299,136 @@
             return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
         }
 
+        // ---- Synced video ----
+        // Every phone plays the host's current song, muted until tapped. The
+        // host is the clock: each player update carries its position, and a
+        // phone that drifts past SYNC_DRIFT_SECONDS seeks back into step.
+        // The YouTube script loads only once a song is playing.
+        const SYNC_DRIFT_SECONDS = 1.5;
+        const sync = {
+            yt: null,
+            ready: false,
+            apiRequested: false,
+            videoId: null,
+            muted: true,
+            failed: false, // YouTube script could not load (offline)
+            lastSeekAt: 0,
+            // { songId, status, hostTime, time, at }: the host's reported
+            // position (hostTime), where we anchor (time) and when (at)
+            anchor: null,
+        };
+        const SYNC_SEEK_COOLDOWN_MS = 3000;
+
+        function loadSyncPlayer() {
+            if (sync.apiRequested) return;
+            sync.apiRequested = true;
+            window.onYouTubeIframeAPIReady = () => {
+                sync.yt = new YT.Player('sync-video-player', {
+                    width: '100%',
+                    height: '100%',
+                    playerVars: { autoplay: 0, controls: 0, disablekb: 1, playsinline: 1, rel: 0, iv_load_policy: 3 },
+                    events: {
+                        onReady: () => {
+                            sync.ready = true;
+                            sync.yt.mute();
+                            applySync();
+                        },
+                        // Loading or a seek leaves this phone behind by however
+                        // long it buffered; catch up as soon as it plays. The
+                        // cooldown stops seek -> buffer -> seek loops on slow Wi-Fi.
+                        onStateChange: (e) => {
+                            if (e.data === YT.PlayerState.PLAYING
+                                && Date.now() - sync.lastSeekAt > SYNC_SEEK_COOLDOWN_MS) {
+                                applySync();
+                            }
+                        },
+                    },
+                });
+            };
+            const tag = document.createElement('script');
+            tag.onerror = () => {
+                sync.failed = true;
+                applySync();
+            };
+            tag.src = 'https://www.youtube.com/iframe_api';
+            document.head.appendChild(tag);
+        }
+
+        function expectedSyncTime() {
+            const a = sync.anchor;
+            return a.status === 'playing' ? a.time + (Date.now() - a.at) / 1000 : a.time;
+        }
+
+        function applySync() {
+            const box = document.getElementById('sync-video');
+            const player = state.roomState?.player;
+            const song = state.screen === 'connected' ? player?.currentSong : null;
+
+            if (!song || sync.failed) {
+                box.hidden = true;
+                sync.anchor = null;
+                if (sync.ready && sync.videoId) sync.yt.stopVideo();
+                sync.videoId = null;
+                return;
+            }
+            box.hidden = false;
+            updateSyncSoundBtn();
+
+            // Re-anchor only when the host's position actually changed. Full
+            // STATE_UPDATEs (queue edits) resend an older position and must
+            // not pull the video backwards. A status change without a new
+            // position (e.g. this phone's own pause, applied before the host
+            // confirms) keeps the position we have already reached.
+            const hostTime = player.currentTime || 0;
+            const a = sync.anchor;
+            const now = Date.now();
+            if (!a || a.songId !== song.id || a.hostTime !== hostTime) {
+                sync.anchor = { songId: song.id, status: player.status, hostTime, time: hostTime, at: now };
+            } else if (a.status !== player.status) {
+                sync.anchor = { ...a, status: player.status, time: expectedSyncTime(), at: now };
+            }
+
+            loadSyncPlayer();
+            if (!sync.ready) return;
+
+            const playing = player.status === 'playing';
+            const want = expectedSyncTime();
+            if (sync.videoId !== song.youtubeId) {
+                sync.videoId = song.youtubeId;
+                if (playing) sync.yt.loadVideoById(song.youtubeId, want);
+                else sync.yt.cueVideoById(song.youtubeId, want);
+                return;
+            }
+
+            const ytState = sync.yt.getPlayerState();
+            if (playing && ytState !== YT.PlayerState.PLAYING && ytState !== YT.PlayerState.BUFFERING) {
+                sync.yt.playVideo();
+            } else if (!playing && ytState === YT.PlayerState.PLAYING) {
+                sync.yt.pauseVideo();
+            }
+            if (Math.abs(sync.yt.getCurrentTime() - want) > SYNC_DRIFT_SECONDS) {
+                sync.yt.seekTo(want, true);
+                sync.lastSeekAt = Date.now();
+            }
+        }
+
+        function updateSyncSoundBtn() {
+            document.getElementById('sync-sound-btn').innerHTML = sync.muted
+                ? `${icons.volumeX}<span>Tap for sound</span>`
+                : `${icons.volume2}<span>Mute</span>`;
+        }
+
+        function toggleSyncSound() {
+            sync.muted = !sync.muted;
+            if (sync.ready) {
+                if (sync.muted) sync.yt.mute();
+                else sync.yt.unMute();
+            }
+            updateSyncSoundBtn();
+        }
+
         function render() {
+            applySync();
             const app = $('#app');
 
             if (state.screen === 'join') {
@@ -1313,7 +1489,7 @@
                         ${icons.music}
                     </div>
                     <h2 style="margin-bottom: 8px;">Connection Lost</h2>
-                    <p style="color: var(--text-secondary);">Could not connect to the host after ${state.maxReconnectAttempts} attempts.</p>
+                    <p style="color: var(--text-secondary);">Could not connect to the host after ${state.maxReconnectAttempts} attempts.${state.publicHostId ? ' If the host restarted the app, scan its new QR code.' : ''}</p>
                     <button class="retry-btn" onclick="reconnect()">
                         ${icons.refreshCw}
                         <span style="margin-left: 8px;">Retry</span>
@@ -1386,7 +1562,7 @@
             <section class="now-playing">
                 ${currentSong ? `
                         <div class="now-playing-content">
-                            <img class="now-playing-thumb" src="${currentSong.thumbnailUrl || `https://i.ytimg.com/vi/${currentSong.youtubeId}/hqdefault.jpg`}" alt="">
+                            <img class="now-playing-thumb" src="${escapeHtml(currentSong.thumbnailUrl || `https://i.ytimg.com/vi/${currentSong.youtubeId}/hqdefault.jpg`)}" alt="">
                             <div class="now-playing-info">
                                 <div class="now-playing-title">${escapeHtml(currentSong.title)}</div>
                                 <div class="now-playing-channel">${escapeHtml(currentSong.artist || 'Unknown Artist')}</div>
@@ -1422,7 +1598,7 @@
                 return `
                                 <div class="queue-item-mini${isRemoveLoading ? ' removing' : ''}">
                                     <div class="queue-number">${i + 1}</div>
-                                    <img class="queue-thumb-mini" src="${song.thumbnailUrl || `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg`}" alt="">
+                                    <img class="queue-thumb-mini" src="${escapeHtml(song.thumbnailUrl || `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg`)}" alt="">
                                     <div class="queue-info-mini">
                                         <div class="queue-title">${escapeHtml(song.title)}</div>
                                         <div class="queue-meta">${escapeHtml(song.addedBy || 'Guest')}</div>
@@ -1483,7 +1659,7 @@
                     const isPlaylistLoading = state.loadingActions.has('playlist_' + result.url);
                     return `
                             <div class="search-result">
-                                <img class="search-result-thumb" src="${result.thumbnail}" alt="">
+                                <img class="search-result-thumb" src="${escapeHtml(result.thumbnail)}" alt="">
                                 <div class="search-result-info">
                                     <div class="search-result-title">${escapeHtml(result.title)}</div>
                                     <div class="search-result-meta">
@@ -1564,7 +1740,7 @@
                 return `
                         <div class="queue-item${isRemoveLoading ? ' removing' : ''}">
                             <div class="queue-number">${i + 1}</div>
-                            <img class="queue-thumb" src="${song.thumbnailUrl || `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg`}" alt="">
+                            <img class="queue-thumb" src="${escapeHtml(song.thumbnailUrl || `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg`)}" alt="">
                             <div class="queue-info">
                                 <div class="queue-title">${escapeHtml(song.title)}</div>
                                 <div class="queue-meta">${escapeHtml(song.addedBy || 'Guest')}</div>
@@ -1632,7 +1808,7 @@
                 return `
                         <div class="queue-item${isRemoveLoading ? ' removing' : ''}">
                             <div class="queue-number">${i + 1}</div>
-                            <img class="queue-thumb" src="${song.thumbnailUrl || `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg`}" alt="">
+                            <img class="queue-thumb" src="${escapeHtml(song.thumbnailUrl || `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg`)}" alt="">
                             <div class="queue-info">
                                 <div class="queue-title">${escapeHtml(song.title)}</div>
                                 <div class="queue-meta">${escapeHtml(song.artist || 'Unknown Artist')}</div>
@@ -1755,7 +1931,7 @@
                 const isLib2QueueLoading = state.loadingActions.has('lib2q_' + song.id + ' ');
                 return `
                         <div class="queue-item">
-                            <img class="queue-thumb" src="${song.thumbnailUrl || `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg`}" alt="">
+                            <img class="queue-thumb" src="${escapeHtml(song.thumbnailUrl || `https://i.ytimg.com/vi/${song.youtubeId}/hqdefault.jpg`)}" alt="">
                             <div class="queue-info">
                                 <div class="queue-title">${escapeHtml(song.title)}</div>
                                 <div class="queue-artist">${escapeHtml(song.artist || 'Unknown Artist')}</div>
@@ -1958,15 +2134,23 @@
             sendCommand({ type: 'SKIP' });
         }
 
+        // The link others can use to join: this page's URL without the in-app
+        // flags, which would put an invited phone into in-app Guest mode.
+        function getInviteUrl() {
+            const url = new URL(window.location.href);
+            url.searchParams.delete('mode');
+            url.searchParams.delete('_cb');
+            return url.toString();
+        }
+
         function showInviteQR() {
-            // Get the current URL (the remote UI URL) which others can use to join
-            const inviteUrl = window.location.href;
+            const inviteUrl = getInviteUrl();
             showModal('Invite Friends', `
                 <div style="text-align: center;">
                     <p style="margin-bottom: 16px; color: var(--text-secondary);">Share this link or scan the QR code:</p>
                     <div id="invite-qr" style="background: white; padding: 16px; border-radius: 12px; display: inline-block; margin-bottom: 16px;"></div>
                     <div style="background: var(--bg-tertiary); padding: 12px; border-radius: 8px; word-break: break-all; font-size: 12px; color: var(--text-primary);">
-                        ${inviteUrl}
+                        ${escapeHtml(inviteUrl)}
                     </div>
                     <button onclick="copyInviteLink()" style="margin-top: 12px; padding: 8px 16px; background: var(--accent); color: white; border: none; border-radius: 20px; cursor: pointer; font-weight: 600;">
                         Copy Link
@@ -1991,7 +2175,7 @@
         }
 
         function copyInviteLink() {
-            navigator.clipboard.writeText(window.location.href).then(() => {
+            navigator.clipboard.writeText(getInviteUrl()).then(() => {
                 showToast('Link copied!');
             }).catch(() => {
                 showToast('Failed to copy');
@@ -2138,6 +2322,19 @@
             state.screen = 'loading';
             render();
 
+            if (state.publicHostId) {
+                initPeer(state.publicHostId, attemptId);
+                // A TURN-relayed link can take longer to form than a LAN one.
+                setTimeout(() => {
+                    if (isStale()) return;
+                    if (state.screen === 'loading') {
+                        console.log('[Remote] Internet connection timed out (20s), retrying...');
+                        scheduleReconnect();
+                    }
+                }, 20000);
+                return;
+            }
+
             socket = io(signalingUrl, {
                 reconnection: false,       // we handle reconnection ourselves
                 timeout: 10000,            // connection timeout
@@ -2224,6 +2421,14 @@
             }
         });
 
+        // ICE servers for internet joins. Add a TURN relay here for phones
+        // behind carrier NAT. Keep in sync with PUBLIC_ICE_SERVERS in
+        // apps/host/src/hooks/usePeerHost.ts.
+        const PUBLIC_ICE_SERVERS = [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' }
+        ];
+
         function initPeer(hostPeerId, attemptId) {
             const isStale = () => attemptId !== connectionAttemptId;
 
@@ -2234,7 +2439,9 @@
             // 0.peerjs.com cloud — which meant this LAN app could not connect a
             // guest at all without internet access. Same-origin by construction:
             // this page is served by that very host.
-            peer = new Peer({
+            // Internet join: PeerJS defaults to the public 0.peerjs.com broker,
+            // which is where the host registered its public id.
+            peer = state.publicHostId ? new Peer({ config: { iceServers: PUBLIC_ICE_SERVERS } }) : new Peer({
                 host: window.location.hostname,
                 port: Number(window.location.port) || (window.location.protocol === 'https:' ? 443 : 80),
                 path: '/',
@@ -2392,15 +2599,6 @@
             window.parent.postMessage({ type: 'REQUEST_LOCAL_PLAYLISTS' }, '*');
         }
 
-        // DEBUG: Verify InApp mode
-        setTimeout(() => {
-            if (state.isInAppRemote) {
-                showToast('Guest Mode detected');
-            } else {
-                // Show URL for debugging
-                showToast('Web Mode: ' + window.location.href);
-            }
-        }, 2000);
 
         render();
     </script>

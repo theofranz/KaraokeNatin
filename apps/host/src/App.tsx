@@ -35,7 +35,7 @@ type AppMode = 'select' | 'host' | 'guest' | 'library';
 // ---- Host-mode wrapper (hooks only active when rendered) ----
 function HostView({ onBack }: { onBack: () => void }) {
   const { roomState, loading, initializeRoom } = useRoomState();
-  const { connectionUrl, connectedClients } = usePeerHost();
+  const { connectionUrl, lanUrl, connectedClients } = usePeerHost();
   const [isPanelCollapsed, setIsPanelCollapsed] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [searching, setSearching] = useState(false);
@@ -150,6 +150,7 @@ function HostView({ onBack }: { onBack: () => void }) {
         <div className={`panel-wrapper ${isMobile && activeTab !== 'controls' ? 'hidden-mobile' : ''}`}>
           <ControlPanel
             connectionUrl={connectionUrl}
+            lanUrl={lanUrl}
             roomId={roomState?.roomId}
             queue={roomState?.queue || []}
             playlists={roomState?.playlists || []}

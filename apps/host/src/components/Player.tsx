@@ -246,7 +246,20 @@ const Player = () => {
                 break;
         }
 
-        updatePlayerState(status);
+        // Send the position on play and pause, not only on the 5s progress
+        // tick: guest phones play the video in sync and anchor on it. Never on
+        // ENDED: handleSongEnded may already have skipped, and the old song's
+        // end time would land on the next song and seek it to the end.
+        let time: number | undefined;
+        if (status === 'playing' || status === 'paused') {
+            try {
+                const t = ytPlayerRef.current?.getCurrentTime();
+                if (typeof t === 'number') time = t;
+            } catch {
+                // Player not ready yet
+            }
+        }
+        updatePlayerState(status, time);
     };
 
     // Update player state in Rust backend

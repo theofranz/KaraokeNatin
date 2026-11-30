@@ -25,6 +25,8 @@ interface SearchResult {
 
 interface ControlPanelProps {
     connectionUrl: string;
+    /** Same-Wi-Fi join link, offered next to the internet one. */
+    lanUrl?: string;
     roomId?: string;
     queue: Song[];
     playlists: PlaylistCollection[];
@@ -379,6 +381,7 @@ const PlaylistSongRow = memo(function PlaylistSongRow({
 
 const ControlPanel = ({
     connectionUrl,
+    lanUrl,
     roomId,
     queue,
     playlists,
@@ -781,7 +784,7 @@ const ControlPanel = ({
                         </FocusableButton>
                         {showInvite && (
                             <div style={{ marginTop: '12px' }}>
-                                <QRDisplay url={connectionUrl} roomId={roomId ?? null} />
+                                <QRDisplay url={connectionUrl} lanUrl={lanUrl} roomId={roomId ?? null} />
                             </div>
                         )}
                     </div>

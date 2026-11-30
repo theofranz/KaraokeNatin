@@ -4,13 +4,21 @@ import { invoke } from '@tauri-apps/api/core';
 
 interface QRDisplayProps {
     url: string | null;
+    /** Same-Wi-Fi link; when it differs from `url`, a switch offers it. */
+    lanUrl?: string;
     roomId: string | null;
 }
 
-const QRDisplay = ({ url, roomId: _roomId }: QRDisplayProps) => {
+const QRDisplay = ({ url: internetOrLanUrl, lanUrl, roomId: _roomId }: QRDisplayProps) => {
     const [displayUrl, setDisplayUrl] = useState<string>('');
     const [loading, setLoading] = useState(true);
     const [copied, setCopied] = useState(false);
+    const [useLan, setUseLan] = useState(false);
+
+    // `url` is the internet link when the public broker is reachable, else
+    // the LAN link; the switch only appears when both exist.
+    const hasChoice = !!lanUrl && !!internetOrLanUrl && lanUrl !== internetOrLanUrl;
+    const url = hasChoice && useLan ? lanUrl : internetOrLanUrl;
 
     useEffect(() => {
         // `url` comes from usePeerHost and already carries the join token
@@ -89,6 +97,30 @@ const QRDisplay = ({ url, roomId: _roomId }: QRDisplayProps) => {
             alignItems: 'center',
             gap: '16px'
         }}>
+            {hasChoice && (
+                <div style={{ display: 'flex', width: '100%', gap: '8px' }}>
+                    {[{ lan: false, label: 'Internet' }, { lan: true, label: 'Same Wi-Fi' }].map(({ lan, label }) => (
+                        <button
+                            key={label}
+                            onClick={() => setUseLan(lan)}
+                            style={{
+                                flex: 1,
+                                padding: '8px',
+                                border: 'none',
+                                borderRadius: '8px',
+                                cursor: 'pointer',
+                                fontSize: '13px',
+                                fontWeight: 500,
+                                background: useLan === lan ? 'var(--accent)' : 'var(--bg-tertiary)',
+                                color: useLan === lan ? 'white' : 'var(--text-primary)',
+                            }}
+                        >
+                            {label}
+                        </button>
+                    ))}
+                </div>
+            )}
+
             {/* QR Code */}
             <div style={{
                 background: 'white',
